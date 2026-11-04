@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+.venv/
+
+# Node
+node_modules/
+npm-debug.log*
+
+# Models & Media
+*.pt
+*.bin
+*.wav
+*.mp3
+*.mp4
+*.mkv
+
+# Temporary output
+output/
+dist/
+build/
+.cache/
