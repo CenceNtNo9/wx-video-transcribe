@@ -6,24 +6,37 @@ docx_generator.py
 支持导出自适应大字号 Word (.docx)、独立网页 (.html) 与 Markdown (.md)
 """
 
+import html
 import os
+from pathlib import Path
 from docx import Document
 from docx.shared import Pt, Inches, RGBColor
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml.ns import qn
 from docx.oxml import OxmlElement
 
+
 def _set_run_font(run, font_name="微软雅黑", size_pt=14, bold=False, color_rgb=(40, 40, 40)):
+    """安全设置西文与东亚字体，复用单一 <w:rFonts> 节点以符合 OOXML Schema 规范。"""
     run.font.name = font_name
     run.font.size = Pt(size_pt)
     run.bold = bold
     run.font.color.rgb = RGBColor(*color_rgb)
+
     rPr = run._r.get_or_add_rPr()
-    rFonts = OxmlElement('w:rFonts')
-    rFonts.set(qn('w:ascii'), font_name)
-    rFonts.set(qn('w:hAnsi'), font_name)
-    rFonts.set(qn('w:eastAsia'), font_name)
-    rPr.append(rFonts)
+    rFonts = rPr.find(qn("w:rFonts"))
+    if rFonts is None:
+        rFonts = OxmlElement("w:rFonts")
+        rPr.insert(0, rFonts)
+    rFonts.set(qn("w:ascii"), font_name)
+    rFonts.set(qn("w:hAnsi"), font_name)
+    rFonts.set(qn("w:eastAsia"), font_name)
+    rFonts.set(qn("w:cs"), font_name)
+
+
+def _ensure_parent_dir(output_path):
+    Path(output_path).resolve().parent.mkdir(parents=True, exist_ok=True)
+
 
 def export_docx(title, items, output_path):
     """
@@ -31,37 +44,51 @@ def export_docx(title, items, output_path):
     items 列表元素格式: (type, text)
       - type: 'body' | 'heading' | 'quote'
     """
+    _ensure_parent_dir(output_path)
     doc = Document()
-    
+
+    # 统一 Normal 基础样式字体，避免 Word/WPS 在空白行或标点处回退宋体
+    normal_style = doc.styles["Normal"]
+    normal_style.font.name = "微软雅黑"
+    normal_rPr = normal_style.element.get_or_add_rPr()
+    normal_rFonts = normal_rPr.find(qn("w:rFonts"))
+    if normal_rFonts is None:
+        normal_rFonts = OxmlElement("w:rFonts")
+        normal_rPr.insert(0, normal_rFonts)
+    normal_rFonts.set(qn("w:eastAsia"), "微软雅黑")
+
     # 页边距
     for section in doc.sections:
         section.top_margin = Inches(0.9)
         section.bottom_margin = Inches(0.9)
         section.left_margin = Inches(1.0)
         section.right_margin = Inches(1.0)
-    
+
     # 标题 (22pt 醒目大字)
     p_title = doc.add_paragraph()
     p_title.alignment = WD_ALIGN_PARAGRAPH.CENTER
     p_title.paragraph_format.space_before = Pt(12)
     p_title.paragraph_format.space_after = Pt(18)
+    p_title.paragraph_format.keep_with_next = True
     run_title = p_title.add_run(title)
     _set_run_font(run_title, font_name="微软雅黑", size_pt=22, bold=True, color_rgb=(20, 20, 20))
-    
+
     # 分割修饰线
     p_div = doc.add_paragraph()
     p_div.alignment = WD_ALIGN_PARAGRAPH.CENTER
     p_div.paragraph_format.space_after = Pt(16)
+    p_div.paragraph_format.keep_with_next = True
     run_div = p_div.add_run("—" * 28)
     _set_run_font(run_div, font_name="微软雅黑", size_pt=10, bold=False, color_rgb=(180, 180, 180))
 
     for ptype, text in items:
         p = doc.add_paragraph()
         p.paragraph_format.line_spacing = 1.45
-        
+
         if ptype == "heading":
             p.paragraph_format.space_before = Pt(16)
             p.paragraph_format.space_after = Pt(8)
+            p.paragraph_format.keep_with_next = True  # 避免小标题孤行留在页尾
             run = p.add_run(text)
             _set_run_font(run, font_name="微软雅黑", size_pt=16, bold=True, color_rgb=(30, 70, 120))
         elif ptype == "quote":
@@ -74,12 +101,13 @@ def export_docx(title, items, output_path):
         else:
             p.paragraph_format.space_before = Pt(0)
             p.paragraph_format.space_after = Pt(10)
-            p.paragraph_format.first_line_indent = Pt(28) # 2汉字首行缩进
+            p.paragraph_format.first_line_indent = Pt(28)  # 2汉字首行缩进
             run = p.add_run(text)
             _set_run_font(run, font_name="微软雅黑", size_pt=14, bold=False, color_rgb=(40, 40, 40))
-            
+
     doc.save(output_path)
     return output_path
+
 
 HTML_TEMPLATE = """<!DOCTYPE html>
 <html lang="zh-CN">
@@ -158,21 +186,27 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 </html>
 """
 
+
 def export_html(title, items, output_path):
+    _ensure_parent_dir(output_path)
+    safe_title = html.escape(title)
     body_html = []
     for ptype, text in items:
+        safe_text = html.escape(text)
         if ptype == "heading":
-            body_html.append(f"<h2>{text}</h2>")
+            body_html.append(f"<h2>{safe_text}</h2>")
         elif ptype == "quote":
-            body_html.append(f"<blockquote><p>{text}</p></blockquote>")
+            body_html.append(f"<blockquote><p>{safe_text}</p></blockquote>")
         else:
-            body_html.append(f"<p>{text}</p>")
-    html_content = HTML_TEMPLATE.format(title=title, body="\n  ".join(body_html))
+            body_html.append(f"<p>{safe_text}</p>")
+    html_content = HTML_TEMPLATE.format(title=safe_title, body="\n  ".join(body_html))
     with open(output_path, "w", encoding="utf-8") as f:
         f.write(html_content)
     return output_path
 
+
 def export_markdown(title, items, output_path):
+    _ensure_parent_dir(output_path)
     md_lines = [f"# {title}\n"]
     for ptype, text in items:
         if ptype == "heading":

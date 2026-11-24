@@ -1,6 +1,6 @@
 {
   "name": "wx-video-transcribe",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "微信视频号全自动解析抓取、音轨提取、本地 Whisper GPU 转写与适老排版文稿整理流水线",
   "main": "src/resolver.js",
   "scripts": {
