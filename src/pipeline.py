@@ -3,17 +3,18 @@
 pipeline.py
 
 端到端全自动流水线
-1. 调用 resolver.js 逆向获取视频直链（支持 530 密钥轮换自动重试与 RSA 分段加密）
-2. 优先调用本机 IDM 多线程高速下载原画视频（Win32 目录事件驱动等待 + 多线程 Range 兜底）
-3. FFmpeg 抽离 16kHz 单声道音轨
-4. Whisper GPU 硬件加速转录（内置简体中文标点引导 prompt）
-5. 生成适老排版 Word (.docx)，可选输出 HTML 与 Markdown，支持从校对后 JSON 一键渲染
+1. 双源视频号解析：优先腾讯元宝第一方接口（需本机 Cookie），未配置或失效时自动降级至 GreenVideo（带退避重试与批量节流）
+2. 支持直接传入本地音视频文件（.mp4/.mov/.mp3/.wav 等），跳过解析与下载直达转写
+3. 优先调用本机魔改版 aria2c 多线程高速下载原画视频（429/503 自动降档 + Python 多线程 Range 兜底）
+4. FFmpeg 抽离 16kHz 单声道音轨（支持在 scratch 目录留存轻量 MP3 缓存供精校复听）
+5. Whisper GPU 硬件加速转录（支持多链接批处理单次惰性加载模型，内置简体中文标点引导并抑制跨窗幻觉）
+6. 生成适老排版 Word (.docx)，可选输出 HTML 与 Markdown，支持从校对后 JSON 批量渲染
 """
 
-import ctypes
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -35,27 +36,39 @@ ROOT_DIR = CURRENT_DIR.parent
 
 try:
     from .docx_generator import export_docx, export_html, export_markdown
+    from .yuanbao_resolver import (
+        YuanbaoCookieExpiredError,
+        YuanbaoCookieMissingError,
+        YuanbaoResolveError,
+        batch_prefetch_via_ego,
+        default_cookie_path,
+        resolve_with_yuanbao,
+        save_cookie,
+    )
 except ImportError:
     from docx_generator import export_docx, export_html, export_markdown
+    from yuanbao_resolver import (
+        YuanbaoCookieExpiredError,
+        YuanbaoCookieMissingError,
+        YuanbaoResolveError,
+        batch_prefetch_via_ego,
+        default_cookie_path,
+        resolve_with_yuanbao,
+        save_cookie,
+    )
 
 DEFAULT_MODEL_PATHS = [
     r"D:\Models\whisper\large-v3-turbo.pt",
     os.path.expanduser(r"~/.cache/whisper/large-v3-turbo.pt"),
 ]
 
-IDM_EXE_PATH = Path(r"C:\Program Files (x86)\Internet Download Manager\IDMan.exe")
+CUSTOM_ARIA2C_PATH = Path(r"C:\Users\Song\.local\bin\aria2c.exe")
 DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
 DEFAULT_WHISPER_PROMPT = "以下是普通话的句子，请使用简体中文，并加上规范的中文标点符号。"
-
-# Win32 directory change notification constants for event-driven file arrival waiting
-_FILE_NOTIFY_CHANGE_FILE_NAME = 0x00000001
-_FILE_NOTIFY_CHANGE_SIZE = 0x00000008
-_FILE_NOTIFY_CHANGE_LAST_WRITE = 0x00000010
-_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
-_WAIT_OBJECT_0 = 0x00000000
+GREENVIDEO_BATCH_COOLDOWN_SEC = 2.5
 
 
 def sanitize_title(raw_title, fallback="wechat_video"):
@@ -79,13 +92,64 @@ def _safe_ascii_stem(vid, fallback="media"):
     return stem or fallback
 
 
-def resolve_video_info(wechat_url):
+def is_local_media_input(source: str) -> bool:
+    """判断输入是否为已存在的本地音视频文件路径。"""
+    if not source:
+        return False
+    s = source.strip()
+    if re.match(r"^https?://", s, flags=re.I):
+        return False
+    try:
+        return Path(s).expanduser().is_file()
+    except OSError:
+        return False
+
+
+def _resolve_with_greenvideo(wechat_url):
     resolver_js = CURRENT_DIR / "resolver.js"
     cmd = ["node", str(resolver_js), wechat_url]
     res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=90)
     if res.returncode != 0:
-        raise RuntimeError(f"解析视频失败: {res.stderr.strip() or res.stdout.strip()}")
-    return json.loads(res.stdout.strip())
+        raise RuntimeError(f"GreenVideo 解析失败: {res.stderr.strip() or res.stdout.strip()}")
+    info = json.loads(res.stdout.strip())
+    info.setdefault("resolver", "greenvideo")
+    return info
+
+
+def resolve_video_info(wechat_url, resolver="auto", cookie_file=None):
+    """
+    解析微信视频号分享链接：
+    - auto: 优先腾讯元宝第一方接口；未配 Cookie 或失效时自动降级至 GreenVideo 备用源。
+    - yuanbao: 仅使用腾讯元宝接口。
+    - greenvideo: 仅使用 GreenVideo 接口。
+    """
+    mode = (resolver or "auto").strip().lower()
+    if mode == "greenvideo":
+        return _resolve_with_greenvideo(wechat_url)
+
+    if mode == "yuanbao":
+        return resolve_with_yuanbao(wechat_url, cookie_file=cookie_file)
+
+    if mode != "auto":
+        raise ValueError(f"不支持的 resolver 模式: {resolver}（可选 auto / yuanbao / greenvideo）")
+
+    try:
+        return resolve_with_yuanbao(wechat_url, cookie_file=cookie_file)
+    except YuanbaoCookieMissingError:
+        print("  [提示] 未配置腾讯元宝 Cookie，使用 GreenVideo 备用解析源（可用 --save-cookie 启用第一方主源）")
+    except YuanbaoCookieExpiredError as e:
+        print(f"  [提示] {e}，自动降级至 GreenVideo 备用解析源（建议更新元宝 Cookie）")
+    except YuanbaoResolveError as e:
+        print(f"  [提示] 元宝解析异常 ({e})，自动降级至 GreenVideo 备用解析源...")
+
+    return _resolve_with_greenvideo(wechat_url)
+
+
+def _find_aria2c():
+    """优先使用本机魔改版 aria2c，其次查找 PATH 中的 aria2c。"""
+    if CUSTOM_ARIA2C_PATH.exists():
+        return str(CUSTOM_ARIA2C_PATH)
+    return shutil.which("aria2c")
 
 
 def _probe_remote_file(url, timeout=12):
@@ -100,101 +164,74 @@ def _probe_remote_file(url, timeout=12):
         return 0, False
 
 
-def _is_file_unlocked(path):
-    """检查文件是否已释放独占写锁（确认 IDM 已完成落盘合并）。"""
-    try:
-        with open(path, "r+b"):
-            return True
-    except OSError:
-        return False
+def _download_with_aria2c(url, target_path, expected_size=0, aria2c_bin=None, connections=32):
+    """使用本机魔改版 aria2c 多线程下载，遇 429/503 自动降档至 16 / 8 并发。"""
+    aria2c_bin = aria2c_bin or _find_aria2c()
+    if not aria2c_bin:
+        raise FileNotFoundError("未找到 aria2c 可执行文件")
 
-
-def _wait_for_file_ready_win32(target_path, expected_size=0, startup_timeout=25.0, total_timeout=180.0):
-    """
-    基于 Win32 FindFirstChangeNotificationW + WaitForSingleObject 的事件驱动落盘等待，
-    避免高频忙轮询，同时在大小匹配且无写入锁后立即返回。
-    """
-    target = Path(target_path)
-    parent = str(target.parent)
-    kernel32 = ctypes.windll.kernel32
-    kernel32.FindFirstChangeNotificationW.argtypes = [ctypes.c_wchar_p, ctypes.c_bool, ctypes.c_uint32]
-    kernel32.FindFirstChangeNotificationW.restype = ctypes.c_void_p
-    kernel32.FindNextChangeNotification.argtypes = [ctypes.c_void_p]
-    kernel32.FindNextChangeNotification.restype = ctypes.c_bool
-    kernel32.FindCloseChangeNotification.argtypes = [ctypes.c_void_p]
-    kernel32.FindCloseChangeNotification.restype = ctypes.c_bool
-    kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-    kernel32.WaitForSingleObject.restype = ctypes.c_uint32
-
-    flags = _FILE_NOTIFY_CHANGE_FILE_NAME | _FILE_NOTIFY_CHANGE_SIZE | _FILE_NOTIFY_CHANGE_LAST_WRITE
-    handle = kernel32.FindFirstChangeNotificationW(parent, False, flags)
-
-    start_ts = time.monotonic()
-    last_size = -1
-    stable_since = None
-
-    try:
-        while True:
-            now = time.monotonic()
-            elapsed = now - start_ts
-
-            if target.exists():
-                try:
-                    cur_size = target.stat().st_size
-                except OSError:
-                    cur_size = 0
-
-                if expected_size > 0:
-                    if cur_size >= expected_size and _is_file_unlocked(target):
-                        return cur_size
-                elif cur_size > 0:
-                    if cur_size == last_size and _is_file_unlocked(target):
-                        if stable_since is None:
-                            stable_since = now
-                        elif now - stable_since >= 1.0:
-                            return cur_size
-                    else:
-                        last_size = cur_size
-                        stable_since = None
-            elif elapsed > startup_timeout:
-                raise TimeoutError(f"IDM 在 {startup_timeout:.0f}s 内未开始落盘目标文件")
-
-            if elapsed > total_timeout:
-                raise TimeoutError(f"IDM 下载超过总超时限制 ({total_timeout:.0f}s)")
-
-            if handle and handle != _INVALID_HANDLE_VALUE:
-                wait_res = kernel32.WaitForSingleObject(handle, 500)
-                if wait_res == _WAIT_OBJECT_0:
-                    kernel32.FindNextChangeNotification(handle)
-            else:
-                time.sleep(0.3)
-    finally:
-        if handle and handle != _INVALID_HANDLE_VALUE:
-            kernel32.FindCloseChangeNotification(handle)
-
-
-def _download_with_idm(url, target_path, expected_size=0):
     target = Path(target_path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    # 先移除同名旧文件，防止 IDM 弹出覆盖确认对话框阻塞流水线
-    if target.exists():
-        target.unlink()
+    control_file = Path(f"{target}.aria2")
+    for stale in (target, control_file):
+        if stale.exists():
+            stale.unlink()
 
+    tiers = [connections]
+    for fallback_tier in (16, 8):
+        if fallback_tier < connections:
+            tiers.append(fallback_tier)
+
+    last_err = ""
     t0 = time.monotonic()
-    cmd = [
-        str(IDM_EXE_PATH),
-        "/d", url,
-        "/p", str(target.parent),
-        "/f", target.name,
-        "/n",
-    ]
-    # 使用非阻塞 Popen 投递：若 IDM 未在后台运行，拉起的是驻留 GUI 进程，不可同步等待退出
-    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    final_size = _wait_for_file_ready_win32(target, expected_size=expected_size, startup_timeout=10.0)
-    cost = time.monotonic() - t0
-    speed_mb = (final_size / (1024 * 1024)) / max(cost, 0.01)
-    print(f"  IDM 下载完成: {final_size / (1024 * 1024):.2f} MB ({cost:.2f}s, {speed_mb:.1f} MB/s)")
-    return str(target)
+
+    for idx, conc in enumerate(tiers):
+        cmd = [
+            aria2c_bin,
+            "-c",
+            "-x", str(conc),
+            "-s", str(conc),
+            "-k", "1M",
+            "--file-allocation=none",
+            "--retry-wait=3",
+            "--max-tries=5",
+            "--allow-overwrite=true",
+            "--auto-file-renaming=false",
+            "--summary-interval=0",
+            "--console-log-level=warn",
+            "--user-agent", DEFAULT_UA,
+            "-d", str(target.parent),
+            "-o", target.name,
+            url,
+        ]
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=180,
+        )
+        if res.returncode == 0 and target.exists():
+            final_size = target.stat().st_size
+            if expected_size > 0 and final_size != expected_size:
+                raise RuntimeError(f"aria2c 下载校验失败: 预期 {expected_size} 字节，实际 {final_size} 字节")
+            if control_file.exists():
+                control_file.unlink(missing_ok=True)
+            cost = time.monotonic() - t0
+            speed_mb = (final_size / (1024 * 1024)) / max(cost, 0.01)
+            print(f"  aria2c 下载完成 (-x {conc}): {final_size / (1024 * 1024):.2f} MB ({cost:.2f}s, {speed_mb:.1f} MB/s)")
+            return str(target)
+
+        output = f"{res.stdout}\n{res.stderr}".strip()
+        last_err = output.splitlines()[-1] if output else f"exit code {res.returncode}"
+        is_throttled = any(code in output for code in ("429", "503", "Too Many Requests", "Service Unavailable"))
+        if is_throttled and idx + 1 < len(tiers):
+            print(f"  [提示] aria2c (-x {conc}) 触发限流，降档至 -x {tiers[idx + 1]} 重试...")
+            continue
+        break
+
+    raise RuntimeError(f"aria2c 下载失败: {last_err}")
 
 
 def _download_range_chunk(url, start_byte, end_byte, timeout=30):
@@ -252,17 +289,24 @@ def _download_with_python_fallback(url, target_path, expected_size=0, accept_ran
 
     cost = time.monotonic() - t0
     speed_mb = (final_size / (1024 * 1024)) / max(cost, 0.01)
-    print(f"  下载完成: {final_size / (1024 * 1024):.2f} MB ({cost:.2f}s, {speed_mb:.1f} MB/s)")
+    print(f"  Range 兜底下载完成: {final_size / (1024 * 1024):.2f} MB ({cost:.2f}s, {speed_mb:.1f} MB/s)")
     return str(target)
 
 
-def download_file(url, target_path, use_idm=True):
+def download_file(url, target_path, use_aria2=True, connections=32):
     expected_size, accept_ranges = _probe_remote_file(url)
-    if use_idm and os.name == "nt" and IDM_EXE_PATH.exists():
+    aria2c_bin = _find_aria2c() if use_aria2 else None
+    if aria2c_bin:
         try:
-            return _download_with_idm(url, target_path, expected_size=expected_size)
+            return _download_with_aria2c(
+                url,
+                target_path,
+                expected_size=expected_size,
+                aria2c_bin=aria2c_bin,
+                connections=connections,
+            )
         except Exception as e:
-            print(f"  [提示] IDM 下载未能按期落盘 ({e})，自动切换多线程分片下载兜底...")
+            print(f"  [提示] aria2c 下载异常 ({e})，自动切换 Python 多线程 Range 兜底...")
     return _download_with_python_fallback(
         url, target_path, expected_size=expected_size, accept_ranges=accept_ranges
     )
@@ -282,7 +326,23 @@ def extract_audio(video_path, audio_path):
     return str(audio_path)
 
 
-def transcribe_audio(audio_path, model_path_or_name=None, device=None, initial_prompt=DEFAULT_WHISPER_PROMPT):
+def export_audio_cache(wav_path, mp3_path):
+    """将 16kHz 单声道 WAV 压缩为轻量 MP3（48kbps）存入 scratch 目录，便于精校复听疑难片段。"""
+    Path(mp3_path).parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-i", str(wav_path),
+        "-c:a", "libmp3lame", "-b:a", "48k", "-ac", "1", "-ar", "16000",
+        str(mp3_path),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if res.returncode != 0:
+        raise RuntimeError(f"FFmpeg 生成音轨缓存失败: {res.stderr.strip()}")
+    return str(mp3_path)
+
+
+def load_whisper_model(model_path_or_name=None, device=None):
+    """加载 Whisper 模型并返回 (model, device)，供单条或批量任务复用。"""
     import torch
     import whisper
 
@@ -301,14 +361,31 @@ def transcribe_audio(audio_path, model_path_or_name=None, device=None, initial_p
     print(f"  正在加载 Whisper 识别引擎: {model_path_or_name} [硬件设备: {device}]...")
     model = whisper.load_model(model_path_or_name, device=device)
     load_cost = time.monotonic() - t0
-    print(f"  模型加载完成 ({load_cost:.2f}s)，开始全速识别音频流...")
+    print(f"  模型加载完成 ({load_cost:.2f}s)")
+    return model, device
 
+
+def transcribe_audio(
+    audio_path,
+    model_path_or_name=None,
+    device=None,
+    initial_prompt=DEFAULT_WHISPER_PROMPT,
+    model=None,
+):
+    if model is None:
+        model, device = load_whisper_model(model_path_or_name=model_path_or_name, device=device)
+    elif not device:
+        device = str(getattr(model, "device", "cpu"))
+
+    print("  开始全速识别音频流...")
     t1 = time.monotonic()
     res = model.transcribe(
         str(audio_path),
         language="zh",
         initial_prompt=initial_prompt,
-        fp16=(device == "cuda"),
+        condition_on_previous_text=False,
+        carry_initial_prompt=True,
+        fp16=(str(device).startswith("cuda")),
         verbose=False,
     )
     asr_cost = time.monotonic() - t1
@@ -317,9 +394,11 @@ def transcribe_audio(audio_path, model_path_or_name=None, device=None, initial_p
 
 
 def _normalize_zh_punctuation(text):
-    """将中文语境中的半角逗号/问号/感叹号规范为全角中文标点。"""
+    """将中文语境中的半角逗号/问号/感叹号及 Whisper 偶发残缺全角标点规范为中文标点。"""
     if not text:
         return ""
+    text = re.sub(r"(?<=[\u4e00-\u9fff])[\ufffdＢ](?=[\u4e00-\u9fff])", "，", text)
+    text = re.sub(r"(?<=[\u4e00-\u9fff])[\ufffdＢ]", "，", text)
     text = re.sub(r"(?<=[\u4e00-\u9fff]),", "，", text)
     text = re.sub(r"(?<=[\u4e00-\u9fff])\?", "？", text)
     text = re.sub(r"(?<=[\u4e00-\u9fff])!", "！", text)
@@ -397,63 +476,113 @@ def render_from_json(json_path, output_dir=None, keep_extras=False):
 
 
 def run_pipeline(
-    wechat_url,
+    source_input,
     output_dir=r"D:\ADownload",
     custom_title=None,
     keep_extras=False,
     raw_out=None,
     skip_docx=False,
-    no_idm=False,
+    use_aria2=True,
+    cache_audio=None,
+    whisper_model=None,
+    whisper_device=None,
+    resolver="auto",
+    cookie_file=None,
+    prefetched_info=None,
 ):
     total_t0 = time.monotonic()
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    print(f"\n[1/5] 解析微信视频分享链接: {wechat_url}")
-    t_resolve = time.monotonic()
-    info = resolve_video_info(wechat_url)
-    vid = info.get("vid") or "output"
-    title = sanitize_title(custom_title or info["title"], fallback=f"wechat_video_{vid}")
-    print(f"  解析成功: 《{title}》 (VID: {vid}, {time.monotonic() - t_resolve:.2f}s)")
+    # 指定 --raw-out 时默认将轻量 MP3 音轨缓存到同目录（绝不写入输出目录 D:\ADownload）
+    if cache_audio is None:
+        cache_audio = bool(raw_out)
+
+    local_mode = is_local_media_input(source_input)
+    local_media_path = Path(source_input).expanduser().resolve() if local_mode else None
+
+    if local_mode:
+        vid = _safe_ascii_stem(local_media_path.stem, fallback="local_media")
+        raw_title = local_media_path.stem
+        title = sanitize_title(custom_title or raw_title, fallback="local_media")
+        info = {
+            "vid": vid,
+            "rawTitle": raw_title,
+            "title": title,
+            "resolver": "local",
+        }
+        print(f"\n[1/5] 检测到本地媒体文件，跳过链接解析与下载: {local_media_path}")
+    else:
+        print(f"\n[1/5] 解析微信视频分享链接: {source_input}")
+        t_resolve = time.monotonic()
+        info = prefetched_info or resolve_video_info(source_input, resolver=resolver, cookie_file=cookie_file)
+        vid = info.get("vid") or "output"
+        title = sanitize_title(custom_title or info["title"], fallback=f"wechat_video_{vid}")
+        used_resolver = info.get("resolver", "unknown")
+        print(f"  解析成功 [{used_resolver}]: 《{title}》 (VID: {vid}, {time.monotonic() - t_resolve:.2f}s)")
 
     docx_path = output_dir / f"{title}.docx"
+    audio_cache_path = None
+    if cache_audio and raw_out:
+        audio_cache_path = Path(raw_out).with_suffix(".mp3")
+
+    def _transcribe_wav(audio_path):
+        if audio_cache_path is not None:
+            t_cache = time.monotonic()
+            export_audio_cache(audio_path, audio_cache_path)
+            cache_mb = audio_cache_path.stat().st_size / (1024 * 1024)
+            print(f"  音轨复听缓存已保存: {audio_cache_path} ({cache_mb:.2f} MB, {time.monotonic() - t_cache:.2f}s)")
+
+        print("\n[4/5] 本地硬件加速语音转写...")
+        if callable(whisper_model):
+            model_obj, device_obj = whisper_model()
+        else:
+            model_obj, device_obj = whisper_model, whisper_device
+        return transcribe_audio(audio_path, model=model_obj, device=device_obj)
 
     def _process_media(media_dir, media_stem):
-        video_path = media_dir / f"{media_stem}.mp4"
         audio_path = media_dir / f"{media_stem}.wav"
-
-        print(f"\n[2/5] 正在下载原画视频流 -> {video_path}")
-        download_file(info["videoUrl"], str(video_path), use_idm=(not no_idm))
+        if local_mode:
+            media_source = local_media_path
+            print("\n[2/5] 本地文件直传模式，跳过网络下载")
+        else:
+            video_path = media_dir / f"{media_stem}.mp4"
+            print(f"\n[2/5] 正在下载原画视频流 -> {video_path}")
+            download_file(info["videoUrl"], str(video_path), use_aria2=use_aria2)
+            media_source = video_path
 
         print(f"\n[3/5] 提取无损音频轨 -> {audio_path}")
         t_ff = time.monotonic()
-        extract_audio(video_path, audio_path)
+        extract_audio(media_source, audio_path)
         print(f"  音轨提取完成 ({time.monotonic() - t_ff:.2f}s)")
 
-        print(f"\n[4/5] 本地硬件加速语音转写...")
-        return transcribe_audio(audio_path)
+        return _transcribe_wav(audio_path)
 
-    if keep_extras:
+    if keep_extras and not local_mode:
         transcribe_result = _process_media(output_dir, title)
     else:
-        # 临时目录内统一使用纯 ASCII 文件名，彻底规避 IDM/FFmpeg 特殊字符编码问题
+        # 临时目录内统一使用纯 ASCII 文件名，彻底规避路径与特殊字符编码问题
         with tempfile.TemporaryDirectory(prefix="wx_transcribe_") as tmp_dir:
             transcribe_result = _process_media(Path(tmp_dir), _safe_ascii_stem(vid))
 
     raw_text = _normalize_zh_punctuation((transcribe_result.get("text") or "").strip())
 
+    meta_path = None
     if raw_out:
         raw_out_path = Path(raw_out)
         raw_out_path.parent.mkdir(parents=True, exist_ok=True)
         raw_out_path.write_text(raw_text, encoding="utf-8")
-        # 同步输出带时间戳与元数据的 sidecar JSON，方便后续人工校对与渲染
+        # 同步输出带时间戳、元数据、解析源与音轨缓存路径的 sidecar JSON
         meta_path = raw_out_path.with_suffix(".meta.json")
         meta_payload = {
             "vid": vid,
-            "url": wechat_url,
+            "url": str(local_media_path) if local_mode else source_input,
+            "resolver": info.get("resolver", "unknown"),
+            "author": info.get("author") or None,
             "title": title,
             "raw_title": info.get("rawTitle", info.get("title", "")),
             "suggested_docx_path": str(docx_path),
+            "audio_cache_path": str(audio_cache_path) if audio_cache_path else None,
             "text": raw_text,
             "segments": [
                 {
@@ -468,12 +597,19 @@ def run_pipeline(
 
     result = {
         "vid": vid,
+        "url": str(local_media_path) if local_mode else source_input,
+        "resolver": info.get("resolver", "unknown"),
         "title": title,
         "raw_text": raw_text,
     }
+    if raw_out:
+        result["raw_path"] = str(raw_out)
+        result["meta_path"] = str(meta_path)
+    if audio_cache_path:
+        result["audio_cache_path"] = str(audio_cache_path)
 
     if not skip_docx:
-        print(f"\n[5/5] 生成适老排版 Word 文档...")
+        print("\n[5/5] 生成适老排版 Word 文档...")
         sections = structure_text_to_sections(raw_text)
         export_docx(title, sections, str(docx_path))
         result["docx_path"] = str(docx_path)
@@ -494,8 +630,120 @@ def run_pipeline(
         print(f"  - Word 文档: {result['docx_path']}")
     if raw_out:
         print(f"  - 原始文稿: {raw_out}")
+    if audio_cache_path:
+        print(f"  - 音轨缓存: {audio_cache_path}")
     if keep_extras and "html_path" in result:
         print(f"  - HTML 页面: {result['html_path']}")
         print(f"  - Markdown:  {result['md_path']}")
 
     return result
+
+
+def run_batch(
+    sources,
+    output_dir=r"D:\ADownload",
+    raw_dir=None,
+    keep_extras=False,
+    skip_docx=False,
+    use_aria2=True,
+    cache_audio=None,
+    resolver="auto",
+    cookie_file=None,
+):
+    """
+    批量处理多条微信视频号链接或本地音视频文件：
+    - Whisper 模型仅在首个成功下载/读取条目时惰性加载并全批复用；
+    - 连续命中 GreenVideo 备用源时自动插入冷却间隔缓解限流；
+    - 单条异常隔离并输出 batch_summary.json。
+    """
+    items = [u.strip() for u in sources if u and u.strip()]
+    if not items:
+        raise ValueError("未提供任何微信视频号链接或本地音视频路径")
+
+    batch_t0 = time.monotonic()
+    print(f"\n=== 批量转写模式：共 {len(items)} 项（Whisper 模型惰性加载并全批复用）===")
+    model_holder = {"model": None, "device": None}
+
+    def _get_shared_model():
+        if model_holder["model"] is None:
+            model_holder["model"], model_holder["device"] = load_whisper_model()
+        return model_holder["model"], model_holder["device"]
+
+    raw_dir_path = Path(raw_dir) if raw_dir else None
+    if raw_dir_path:
+        raw_dir_path.mkdir(parents=True, exist_ok=True)
+
+    summary = []
+    failed = 0
+    prev_used_greenvideo = False
+
+    prefetched_map = {}
+    remote_urls = [s for s in items if not is_local_media_input(s)]
+    if len(remote_urls) > 1 and (resolver or "auto").strip().lower() in ("auto", "yuanbao"):
+        try:
+            t_pre = time.monotonic()
+            prefetched_map = batch_prefetch_via_ego(remote_urls, cookie_file=cookie_file)
+            if prefetched_map:
+                print(
+                    f"  [预解析] ego-browser 元宝通道一次性解析完成 "
+                    f"{len(prefetched_map)}/{len(remote_urls)} 条 ({time.monotonic() - t_pre:.2f}s)"
+                )
+        except Exception as e:
+            print(f"  [提示] ego-browser 批量预解析未命中 ({e})，将按单条策略继续...")
+
+    for idx, src in enumerate(items, start=1):
+        print(f"\n-------------------- [{idx}/{len(items)}] --------------------")
+        if prev_used_greenvideo and not is_local_media_input(src) and src not in prefetched_map:
+            print(f"  [节流] 备用源冷却等待 {GREENVIDEO_BATCH_COOLDOWN_SEC:.1f}s...")
+            time.sleep(GREENVIDEO_BATCH_COOLDOWN_SEC)
+
+        raw_out = None
+        if raw_dir_path:
+            raw_out = str(raw_dir_path / f"v{idx}_raw.txt")
+        try:
+            res = run_pipeline(
+                src,
+                output_dir=output_dir,
+                keep_extras=keep_extras,
+                raw_out=raw_out,
+                skip_docx=skip_docx,
+                use_aria2=use_aria2,
+                cache_audio=cache_audio,
+                whisper_model=_get_shared_model,
+                resolver=resolver,
+                cookie_file=cookie_file,
+                prefetched_info=prefetched_map.get(src),
+            )
+            prev_used_greenvideo = res.get("resolver") == "greenvideo"
+            entry = {
+                "index": idx,
+                "status": "ok",
+                "url": res.get("url", src),
+                "resolver": res.get("resolver"),
+                "vid": res.get("vid"),
+                "title": res.get("title"),
+                "raw_path": res.get("raw_path"),
+                "meta_path": res.get("meta_path"),
+                "audio_cache_path": res.get("audio_cache_path"),
+                "docx_path": res.get("docx_path"),
+            }
+            summary.append(entry)
+        except Exception as e:
+            failed += 1
+            prev_used_greenvideo = False
+            print(f"\n[错误] 第 {idx} 项处理失败 ({src}): {e}", file=sys.stderr)
+            summary.append({
+                "index": idx,
+                "status": "error",
+                "url": src,
+                "error": str(e),
+            })
+
+    if raw_dir_path:
+        summary_path = raw_dir_path / "batch_summary.json"
+        summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"\n批量清单已写入: {summary_path}")
+
+    total_cost = time.monotonic() - batch_t0
+    print(f"\n=== 批量任务结束：成功 {len(items) - failed}/{len(items)}，总耗时 {total_cost:.2f}s ===")
+    return summary, failed

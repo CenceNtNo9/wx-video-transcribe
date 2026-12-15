@@ -14,7 +14,7 @@ const AES_SECRET_IV = 'a2Vkb3VAODk4OSE2MzIzMw=='; // Base64 of 'kedou@8989!63233
 const DEFAULT_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 const REQUEST_TIMEOUT_MS = 20000;
-const MAX_RETRY_530 = 2;
+const MAX_RETRY_ATTEMPTS = 2;
 
 function toPublicKeyPem(k1) {
   const clean = k1.replace(/\s+/g, '');
@@ -161,39 +161,57 @@ async function callExtractOnce(wechatUrl) {
 }
 
 async function resolveVideo(wechatUrl) {
-  let res = null;
-  for (let attempt = 0; attempt <= MAX_RETRY_530; attempt++) {
-    res = await callExtractOnce(wechatUrl);
-    if (res.data && res.data.success && res.data.data) {
-      break;
+  let lastError = null;
+  for (let attempt = 0; attempt <= MAX_RETRY_ATTEMPTS; attempt++) {
+    try {
+      const res = await callExtractOnce(wechatUrl);
+      const code = res.data && res.data.code;
+      const info = res.data && res.data.success ? res.data.data : null;
+      const videoItem = info
+        ? (info.videoItemVoList || []).find(
+            (v) => v.fileType === 'video' && v.baseUrl && v.baseUrl.startsWith('http')
+          )
+        : null;
+
+      if (info && videoItem) {
+        return {
+          vid: info.vid || 'unknown',
+          rawTitle: info.displayTitle || '',
+          title: sanitizeTitle(info.displayTitle, info.vid),
+          videoUrl: videoItem.baseUrl,
+          coverUrl: ((info.videoItemVoList || []).find((v) => v.fileType === 'image') || {}).baseUrl || null,
+          resolver: 'greenvideo'
+        };
+      }
+
+      // 530 密钥轮换、429/5xx 瞬时限流或空 videoItemVoList 均做退避重试
+      const isKeyRotate = code === 530;
+      const isTransientEmpty = Boolean(info && !videoItem);
+      const isThrottleOrServer = res.status === 429 || res.status >= 500;
+      lastError = isTransientEmpty
+        ? new Error('No downloadable video URL found in extraction response (possible rate limit)')
+        : new Error(
+            `Extraction failed (HTTP ${res.status}, attempt ${attempt + 1}): ${JSON.stringify(res.data || res.raw.slice(0, 300))}`
+          );
+
+      if ((isKeyRotate || isTransientEmpty || isThrottleOrServer) && attempt < MAX_RETRY_ATTEMPTS) {
+        const delayMs = isKeyRotate ? 400 * (attempt + 1) : 2000 * (attempt + 1);
+        await new Promise((r) => setTimeout(r, delayMs));
+        continue;
+      }
+      throw lastError;
+    } catch (err) {
+      lastError = err;
+      const isTimeout = /timed out|ECONNRESET|ETIMEDOUT/i.test(err.message || '');
+      if (isTimeout && attempt < MAX_RETRY_ATTEMPTS) {
+        await new Promise((r) => setTimeout(r, 2000 * (attempt + 1)));
+        continue;
+      }
+      throw err;
     }
-    const code = res.data && res.data.code;
-    // 对齐 GreenVideo 前端逻辑：code 530 表示服务端密钥已轮换或数据处理异常，刷新密钥重试
-    if (code === 530 && attempt < MAX_RETRY_530) {
-      await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
-      continue;
-    }
-    throw new Error(
-      `Extraction failed (HTTP ${res.status}, attempt ${attempt + 1}): ${JSON.stringify(res.data || res.raw.slice(0, 300))}`
-    );
   }
 
-  const info = res.data.data;
-  const videoItem = (info.videoItemVoList || []).find(
-    (v) => v.fileType === 'video' && v.baseUrl && v.baseUrl.startsWith('http')
-  );
-
-  if (!videoItem) {
-    throw new Error('No downloadable video URL found in extraction response');
-  }
-
-  return {
-    vid: info.vid || 'unknown',
-    rawTitle: info.displayTitle || '',
-    title: sanitizeTitle(info.displayTitle, info.vid),
-    videoUrl: videoItem.baseUrl,
-    coverUrl: ((info.videoItemVoList || []).find((v) => v.fileType === 'image') || {}).baseUrl || null
-  };
+  throw lastError || new Error('GreenVideo extraction failed');
 }
 
 // CLI usage: node resolver.js "<url>"
