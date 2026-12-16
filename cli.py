@@ -11,7 +11,14 @@ from pathlib import Path
 # Add src to sys.path
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
-from pipeline import default_cookie_path, render_from_json, run_batch, run_pipeline, save_cookie
+from pipeline import (
+    DEFAULT_OUTPUT_DIR,
+    default_cookie_path,
+    render_from_json,
+    run_batch,
+    run_pipeline,
+    save_cookie,
+)
 
 
 def main():
@@ -23,8 +30,19 @@ def main():
         nargs="*",
         help="一个或多个微信视频号分享短链接 (https://weixin.qq.com/sph/...) 或本地音视频文件路径",
     )
-    parser.add_argument("-o", "--output-dir", default=r"D:\ADownload", help="成果文件输出目录 (默认: D:\\ADownload)")
+    parser.add_argument(
+        "-o",
+        "--output-dir",
+        default=DEFAULT_OUTPUT_DIR,
+        help="成果文件输出目录 (默认读取环境变量 WX_OUTPUT_DIR，否则为 ./output)",
+    )
     parser.add_argument("-t", "--title", default=None, help="自定义文档与视频标题（仅单条输入时生效）")
+    parser.add_argument(
+        "-m",
+        "--model",
+        default=None,
+        help="Whisper 模型名称或本地 .pt 权重路径 (默认读取 WX_WHISPER_MODEL，否则使用 turbo)",
+    )
     parser.add_argument(
         "--resolver",
         choices=("auto", "yuanbao", "greenvideo"),
@@ -92,6 +110,7 @@ def main():
                 skip_docx=args.skip_docx,
                 use_aria2=(not args.no_aria2),
                 cache_audio=cache_audio,
+                model_path_or_name=args.model,
                 resolver=args.resolver,
                 cookie_file=args.cookie_file,
             )
@@ -108,6 +127,7 @@ def main():
             skip_docx=args.skip_docx,
             use_aria2=(not args.no_aria2),
             cache_audio=cache_audio,
+            model_path_or_name=args.model,
             resolver=args.resolver,
             cookie_file=args.cookie_file,
         )

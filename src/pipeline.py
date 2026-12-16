@@ -57,12 +57,12 @@ except ImportError:
         save_cookie,
     )
 
+DEFAULT_OUTPUT_DIR = os.environ.get("WX_OUTPUT_DIR") or "./output"
 DEFAULT_MODEL_PATHS = [
-    r"D:\Models\whisper\large-v3-turbo.pt",
     os.path.expanduser(r"~/.cache/whisper/large-v3-turbo.pt"),
 ]
 
-CUSTOM_ARIA2C_PATH = Path(r"C:\Users\Song\.local\bin\aria2c.exe")
+CUSTOM_ARIA2C_PATH = Path.home() / ".local" / "bin" / ("aria2c.exe" if os.name == "nt" else "aria2c")
 DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -226,8 +226,10 @@ def _download_with_aria2c(url, target_path, expected_size=0, aria2c_bin=None, co
         output = f"{res.stdout}\n{res.stderr}".strip()
         last_err = output.splitlines()[-1] if output else f"exit code {res.returncode}"
         is_throttled = any(code in output for code in ("429", "503", "Too Many Requests", "Service Unavailable"))
-        if is_throttled and idx + 1 < len(tiers):
-            print(f"  [提示] aria2c (-x {conc}) 触发限流，降档至 -x {tiers[idx + 1]} 重试...")
+        is_conn_cap = "max-connection-per-server" in output or "must be between 1 and 16" in output
+        if (is_throttled or is_conn_cap) and idx + 1 < len(tiers):
+            reason = "超过标准版并发上限" if is_conn_cap else "触发限流"
+            print(f"  [提示] aria2c (-x {conc}) {reason}，自动降档至 -x {tiers[idx + 1]} 重试...")
             continue
         break
 
@@ -350,6 +352,10 @@ def load_whisper_model(model_path_or_name=None, device=None):
         device = "cuda" if torch.cuda.is_available() else "cpu"
 
     if not model_path_or_name:
+        env_model = os.environ.get("WX_WHISPER_MODEL", "").strip()
+        if env_model:
+            model_path_or_name = os.path.expanduser(env_model)
+    if not model_path_or_name:
         for p in DEFAULT_MODEL_PATHS:
             if os.path.exists(p):
                 model_path_or_name = p
@@ -455,7 +461,7 @@ def render_from_json(json_path, output_dir=None, keep_extras=False):
         out_dir = docx_path.parent
         file_stem = docx_path.stem
     else:
-        out_dir = Path(output_dir or r"D:\ADownload")
+        out_dir = Path(output_dir or DEFAULT_OUTPUT_DIR)
         file_stem = sanitize_title(payload.get("filename") or title)
         docx_path = out_dir / f"{file_stem}.docx"
 
@@ -477,7 +483,7 @@ def render_from_json(json_path, output_dir=None, keep_extras=False):
 
 def run_pipeline(
     source_input,
-    output_dir=r"D:\ADownload",
+    output_dir=None,
     custom_title=None,
     keep_extras=False,
     raw_out=None,
@@ -486,15 +492,16 @@ def run_pipeline(
     cache_audio=None,
     whisper_model=None,
     whisper_device=None,
+    model_path_or_name=None,
     resolver="auto",
     cookie_file=None,
     prefetched_info=None,
 ):
     total_t0 = time.monotonic()
-    output_dir = Path(output_dir)
+    output_dir = Path(output_dir or DEFAULT_OUTPUT_DIR)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    # 指定 --raw-out 时默认将轻量 MP3 音轨缓存到同目录（绝不写入输出目录 D:\ADownload）
+    # 指定 --raw-out 时默认将轻量 MP3 音轨缓存到同目录（绝不写入输出目录）
     if cache_audio is None:
         cache_audio = bool(raw_out)
 
@@ -538,7 +545,12 @@ def run_pipeline(
             model_obj, device_obj = whisper_model()
         else:
             model_obj, device_obj = whisper_model, whisper_device
-        return transcribe_audio(audio_path, model=model_obj, device=device_obj)
+        return transcribe_audio(
+            audio_path,
+            model_path_or_name=model_path_or_name,
+            model=model_obj,
+            device=device_obj,
+        )
 
     def _process_media(media_dir, media_stem):
         audio_path = media_dir / f"{media_stem}.wav"
@@ -641,12 +653,13 @@ def run_pipeline(
 
 def run_batch(
     sources,
-    output_dir=r"D:\ADownload",
+    output_dir=None,
     raw_dir=None,
     keep_extras=False,
     skip_docx=False,
     use_aria2=True,
     cache_audio=None,
+    model_path_or_name=None,
     resolver="auto",
     cookie_file=None,
 ):
@@ -666,7 +679,9 @@ def run_batch(
 
     def _get_shared_model():
         if model_holder["model"] is None:
-            model_holder["model"], model_holder["device"] = load_whisper_model()
+            model_holder["model"], model_holder["device"] = load_whisper_model(
+                model_path_or_name=model_path_or_name
+            )
         return model_holder["model"], model_holder["device"]
 
     raw_dir_path = Path(raw_dir) if raw_dir else None
